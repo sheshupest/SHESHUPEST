@@ -6,3 +6,16 @@ build/
 .idea/
 .vscode/
 android/local.properties
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Backup files
+*_backup.dart
+*_backup.py
+*.bak
+
+# Build files
+pestguard-desktop/

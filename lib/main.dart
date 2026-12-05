@@ -1,25 +1,31 @@
-import 'dart:io';
+import 'dart:ui' as ui;
 import 'dart:convert';
-import 'package:flutter/foundation.dart';
+import 'dart:typed_data';
+import 'dart:html' as html;
+
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:camera/camera.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:pdf/pdf.dart';
+import 'package:printing/printing.dart';
+import 'package:intl/intl.dart';
+
+const String backendUrl = 'http://127.0.0.1:5000';
+
+const Color forest = Color(0xFF153D2B);
+const Color green = Color(0xFF2E8B57);
+const Color mint = Color(0xFFE7F3EB);
+const Color cream = Color(0xFFF6F8F4);
+const Color ink = Color(0xFF18231D);
+const Color muted = Color(0xFF77837B);
+const Color red = Color(0xFFD95D52);
+const Color amber = Color(0xFFF0A83A);
 
 void main() {
   runApp(const PestGuardApp());
-}
-
-class AppColors {
-  static const forest = Color(0xFF153D2B);
-  static const green = Color(0xFF2E8B57);
-  static const mint = Color(0xFFE7F3EB);
-  static const cream = Color(0xFFF6F8F4);
-  static const ink = Color(0xFF18231D);
-  static const muted = Color(0xFF77837B);
-  static const line = Color(0xFFE7ECE7);
-  static const amber = Color(0xFFF0A83A);
-  static const red = Color(0xFFD95D52);
-  static const blue = Color(0xFF4F7CAC);
 }
 
 class PestGuardApp extends StatelessWidget {
@@ -28,42 +34,98 @@ class PestGuardApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'PestGuard',
       debugShowCheckedModeBanner: false,
+      title: 'PestGuard',
       theme: ThemeData(
         useMaterial3: true,
-        scaffoldBackgroundColor: AppColors.cream,
+        scaffoldBackgroundColor: cream,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: AppColors.green,
-          primary: AppColors.forest,
-          surface: Colors.white,
-        ),
-        fontFamily: 'Roboto',
-        navigationBarTheme: NavigationBarThemeData(
-          height: 72,
-          labelTextStyle: WidgetStateProperty.resolveWith((states) {
-            final selected = states.contains(WidgetState.selected);
-            return TextStyle(
-              fontSize: 11,
-              fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-            );
-          }),
-        ),
-        snackBarTheme: const SnackBarThemeData(
-          behavior: SnackBarBehavior.floating,
-          backgroundColor: AppColors.forest,
-          contentTextStyle: TextStyle(color: Colors.white),
-        ),
-        appBarTheme: const AppBarTheme(
-          backgroundColor: AppColors.cream,
-          foregroundColor: AppColors.ink,
-          elevation: 0,
-          centerTitle: false,
+          seedColor: green,
+          primary: forest,
         ),
       ),
       home: const MainShell(),
     );
   }
+}
+
+class ScanRecord {
+  final String pest;
+  final double confidence;
+  final bool detected;
+  final String hardware;
+  final DateTime date;
+
+  ScanRecord({
+    required this.pest,
+    required this.confidence,
+    required this.detected,
+    required this.hardware,
+    required this.date,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'pest': pest,
+        'confidence': confidence,
+        'detected': detected,
+        'hardware': hardware,
+        'date': date.toIso8601String(),
+      };
+
+  factory ScanRecord.fromJson(Map<String, dynamic> json) {
+    return ScanRecord(
+      pest: json['pest'] ?? 'Unknown',
+      confidence: (json['confidence'] ?? 0).toDouble(),
+      detected: json['detected'] == true,
+      hardware: json['hardware'] ?? 'Unknown',
+      date: DateTime.tryParse(json['date'] ?? '') ?? DateTime.now(),
+    );
+  }
+}
+
+Map<String, String> getPestInfo(String pest) {
+  final name = pest.toLowerCase();
+
+  if (name.contains('grasshopper')) {
+    return {
+      'type': 'Chewing insect',
+      'danger': 'Medium',
+      'crop': 'Vegetables, cereals and leafy crops',
+      'damage': 'Feeds on leaves and may cause defoliation.',
+      'action':
+          'Inspect leaves and monitor pest numbers. Follow locally recommended pest management guidance.',
+    };
+  }
+
+  if (name.contains('tomato hornworm')) {
+    return {
+      'type': 'Caterpillar / moth larva',
+      'danger': 'High',
+      'crop': 'Tomato and related crops',
+      'damage': 'Can consume leaves and damage developing fruits.',
+      'action':
+          'Inspect plants and seek locally recommended control guidance.',
+    };
+  }
+
+  if (name.contains('aphid')) {
+    return {
+      'type': 'Sap-sucking insect',
+      'danger': 'Medium',
+      'crop': 'Vegetables and many other crops',
+      'damage': 'Feeds on plant sap and may transmit plant viruses.',
+      'action': 'Inspect new growth and monitor colonies.',
+    };
+  }
+
+  return {
+    'type': 'Identification required',
+    'danger': 'Unrated',
+    'crop': 'Depends on pest species',
+    'damage': 'No specific damage information available.',
+    'action':
+        'Confirm the pest species before choosing a control method.',
+  };
 }
 
 class MainShell extends StatefulWidget {
@@ -74,1140 +136,1604 @@ class MainShell extends StatefulWidget {
 }
 
 class _MainShellState extends State<MainShell> {
-  int _selectedIndex = 0;
-  XFile? _selectedImage;
-  final ImagePicker _picker = ImagePicker();
-  bool _isPreparing = false;
-  String _scanMessage = 'Choose a crop image to run AI detection.';
-  String? _resultText;
-  final List<ScanRecord> _history = [];
+  final ImagePicker picker = ImagePicker();
+  final TextEditingController ipController = TextEditingController();
 
-  Future<void> _pickImage(ImageSource source) async {
+  CameraController? cameraController;
+  bool cameraInitializing = false;
+  Uint8List? selectedImageBytes;
+
+  int pageIndex = 0;
+  bool scanning = false;
+  bool loading = true;
+  bool backendOnline = false;
+  bool hardwareOnline = false;
+
+  String hardwareIp = '192.168.137.145';
+  String statusMessage = 'Select an image to begin.';
+  String? errorMessage;
+
+  Map<String, dynamic>? detection;
+  List<ScanRecord> history = [];
+
+  @override
+  void initState() {
+    super.initState();
+    ipController.text = hardwareIp;
+    loadData();
+  }
+
+  @override
+  void dispose() {
+    cameraController?.dispose();
+    ipController.dispose();
+    super.dispose();
+  }
+
+  Future<void> startLiveCamera() async {
+    if (cameraInitializing) return;
+
+    setState(() {
+      cameraInitializing = true;
+      errorMessage = null;
+      statusMessage = 'Opening live camera...';
+      selectedImageBytes = null;
+      detection = null;
+      pageIndex = 1;
+    });
+
+    CameraController? openingController;
     try {
-      final image = await _picker.pickImage(
+      final cameras = await availableCameras();
+      if (cameras.isEmpty) {
+        throw Exception('No camera was found on this device.');
+      }
+
+      openingController = CameraController(
+        cameras.first,
+        ResolutionPreset.high,
+        enableAudio: false,
+      );
+
+      await openingController.initialize();
+
+      if (!mounted) {
+        await openingController.dispose();
+        return;
+      }
+
+      final previousController = cameraController;
+      cameraController = openingController;
+      await previousController?.dispose();
+
+      setState(() {
+        statusMessage = 'Live camera ready. Point it at a crop or pest.';
+        cameraInitializing = false;
+      });
+    } catch (e) {
+      await openingController?.dispose();
+      if (!mounted) return;
+      setState(() {
+        cameraInitializing = false;
+        errorMessage =
+            'Could not open the camera: $e. Check Chrome camera permission and try again.';
+        statusMessage = 'Camera is unavailable.';
+      });
+    }
+  }
+
+  Future<void> captureLiveImage() async {
+    final controller = cameraController;
+    if (controller == null || !controller.value.isInitialized) return;
+
+    try {
+      setState(() {
+        statusMessage = 'Capturing image...';
+        errorMessage = null;
+      });
+
+      final picture = await controller.takePicture();
+      final bytes = await picture.readAsBytes();
+      await controller.dispose();
+
+      if (!mounted) return;
+
+      cameraController = null;
+      setState(() {
+        selectedImageBytes = bytes;
+        detection = null;
+        statusMessage = 'Image captured. Analyse it or retake the photo.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        errorMessage = 'Could not capture image: $e';
+        statusMessage = 'Capture failed.';
+      });
+    }
+  }
+
+  Future<void> retakeLiveImage() async {
+    setState(() {
+      selectedImageBytes = null;
+      detection = null;
+      errorMessage = null;
+    });
+    await startLiveCamera();
+  }
+
+  Future<void> loadData() async {
+    final prefs = await SharedPreferences.getInstance();
+
+    final savedHistory = prefs.getString('pestguard_history');
+    final savedIp = prefs.getString('pestguard_hardware_ip');
+
+    if (savedHistory != null) {
+      try {
+        final decoded = jsonDecode(savedHistory) as List;
+        history = decoded
+            .map((item) => ScanRecord.fromJson(
+                  Map<String, dynamic>.from(item),
+                ))
+            .toList();
+      } catch (_) {
+        history = [];
+      }
+    }
+
+    if (savedIp != null && savedIp.isNotEmpty) {
+      hardwareIp = savedIp;
+      ipController.text = savedIp;
+    }
+
+    if (mounted) {
+      setState(() => loading = false);
+    }
+
+    await checkConnections();
+  }
+
+  Future<void> saveHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      'pestguard_history',
+      jsonEncode(history.map((item) => item.toJson()).toList()),
+    );
+  }
+
+  Future<void> chooseImage(ImageSource source) async {
+    try {
+      final activeCamera = cameraController;
+      if (activeCamera != null) {
+        setState(() => cameraController = null);
+        await activeCamera.dispose();
+      }
+
+      final image = await picker.pickImage(
         source: source,
         imageQuality: 88,
         maxWidth: 1800,
       );
-      if (image == null || !mounted) return;
-      setState(() {
-        _selectedImage = image;
-        _resultText = null;
-        _scanMessage = 'Image selected. Ready for Roboflow analysis.';
-        _selectedIndex = 1;
-      });
-    } on Exception catch (error) {
-      debugPrint('Image selection failed: $error');
+
+      if (image == null) return;
+
+      final bytes = await image.readAsBytes();
+
       if (!mounted) return;
-      _showMessage('Could not open image picker. Check app permissions.');
+
+      setState(() {
+        selectedImageBytes = bytes;
+        detection = null;
+        errorMessage = null;
+        statusMessage = 'Image ready for AI analysis.';
+        pageIndex = 1;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        errorMessage = 'Could not select image: $e';
+      });
     }
   }
 
-  Future<void> _prepareScan() async {
-    final image = _selectedImage;
-    if (image == null) {
-      _showMessage('Select an image first.');
+  Future<void> runDetection() async {
+    if (selectedImageBytes == null) {
+      setState(() {
+        errorMessage = 'Choose an image first.';
+      });
       return;
     }
 
     setState(() {
-      _isPreparing = true;
-      _resultText = null;
-      _scanMessage = 'Uploading image to PestGuard AI...';
+      scanning = true;
+      errorMessage = null;
+      statusMessage = 'AI is analysing your image...';
+      detection = null;
     });
 
     try {
-      final bytes = await image.readAsBytes();
-      if (bytes.isEmpty) {
-        throw Exception('The selected image is empty.');
-      }
+      final request = http.MultipartRequest(
+        'POST',
+        Uri.parse('$backendUrl/detect'),
+      );
 
-      final uri = Uri.parse('http://127.0.0.1:5000/detect');
-      final request = http.MultipartRequest('POST', uri);
       request.files.add(
         http.MultipartFile.fromBytes(
           'image',
-          bytes,
-          filename: image.name.isEmpty ? 'crop_image.jpg' : image.name,
+          selectedImageBytes!,
+          filename: 'pest_image.jpg',
         ),
       );
 
-      final streamedResponse = await request.send().timeout(
-        const Duration(seconds: 120),
+      final streamed = await request.send().timeout(
+        const Duration(seconds: 130),
       );
-      final response = await http.Response.fromStream(streamedResponse);
 
-      Map<String, dynamic> body;
-      try {
-        body = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {
-        throw Exception('Backend returned an unreadable response.');
+      final response = await http.Response.fromStream(streamed);
+      final body = jsonDecode(response.body);
+
+      if (body is! Map) {
+        throw Exception('Unexpected backend response.');
       }
 
-      if (response.statusCode < 200 ||
-          response.statusCode >= 300 ||
-          body['success'] != true) {
-        throw Exception(
-          body['error']?.toString() ??
-              'Detection failed (HTTP ${response.statusCode}).',
-        );
+      if (response.statusCode != 200 || body['success'] != true) {
+        throw Exception(body['error'] ?? 'Detection failed.');
       }
 
-      final result = body['result'];
-      final formattedResult = const JsonEncoder.withIndent(
-        '  ',
-      ).convert(result);
+      final pest =
+          (body['pest'] ?? body['pest_name'] ?? 'None').toString();
+
+      final rawConfidence = (body['confidence'] ?? 0).toDouble();
+      final confidence = rawConfidence > 0 && rawConfidence <= 1
+          ? rawConfidence * 100
+          : rawConfidence;
+
+      final detected = body['detected'] == true;
+
+      final hardware = body['hardware'] is Map
+          ? Map<String, dynamic>.from(body['hardware'])
+          : <String, dynamic>{};
+
+      final hardwareSent = hardware['sent'] == true ||
+          body['hardware_status'] == 'updated';
+
+      final record = ScanRecord(
+        pest: pest,
+        confidence: confidence,
+        detected: detected,
+        hardware: hardwareSent ? 'Connected' : 'Not responding',
+        date: DateTime.now(),
+      );
+
+      history.insert(0, record);
+      await saveHistory();
 
       if (!mounted) return;
+
       setState(() {
-        _isPreparing = false;
-        _scanMessage = 'Roboflow analysis completed successfully.';
-        _resultText = formattedResult;
-        _history.insert(
-          0,
-          ScanRecord(
-            title: 'Pest detection',
-            date: DateTime.now(),
-            status: 'Analysis completed',
+        detection = Map<String, dynamic>.from(body);
+        statusMessage = detected
+            ? 'Pest detected successfully.'
+            : 'No pest detected in this image.';
+        hardwareOnline = hardwareSent;
+      });
+
+      await downloadScanReport(record);
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        errorMessage = e.toString().replaceFirst('Exception: ', '');
+        statusMessage = 'Scan could not be completed.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => scanning = false);
+      }
+    }
+  }  // AUTOMATIC ONE-PAGE, COLOURFUL PDF FOR THIS SCAN ONLY
+
+  Future<void> downloadScanReport(ScanRecord record) async {
+    try {
+      final pdf = pw.Document();
+
+      final info = record.detected
+          ? getPestInfo(record.pest)
+          : {
+              'type': 'No pest detected',
+              'danger': 'Not applicable',
+              'crop': 'No affected crop identified',
+              'damage': 'No pest damage identified in this scan.',
+              'action': 'Continue regular crop monitoring.',
+            };
+
+      final date = DateFormat('dd MMM yyyy, hh:mm a').format(record.date);
+      final confidence = record.confidence.clamp(0, 100).toDouble();
+      final confidenceFlex = confidence.round().clamp(1, 100).toInt();
+      final remainingFlex = (100 - confidence.round()).clamp(1, 100).toInt();
+
+      final blue = PdfColor.fromInt(0xFF2475D8);
+      final darkBlue = PdfColor.fromInt(0xFF174A82);
+      final paleBlue = PdfColor.fromInt(0xFFE7F2FF);
+      final lightBlue = PdfColor.fromInt(0xFFD5E9FF);
+      final ink = PdfColor.fromInt(0xFF243447);
+      final grey = PdfColor.fromInt(0xFF667085);
+      final paleGrey = PdfColor.fromInt(0xFFF3F5F7);
+      final greenPdf = PdfColor.fromInt(0xFF239653);
+      final paleGreen = PdfColor.fromInt(0xFFE8F5EC);
+      final redPdf = PdfColor.fromInt(0xFFD83B45);
+      final paleRed = PdfColor.fromInt(0xFFFFE9EA);
+      final amberPdf = PdfColor.fromInt(0xFFB7791F);
+      final paleAmber = PdfColor.fromInt(0xFFFFF4D9);
+
+      final danger = info['danger'] ?? 'Unrated';
+      final dangerColor = danger.toLowerCase() == 'high'
+          ? redPdf
+          : danger.toLowerCase() == 'medium'
+              ? amberPdf
+              : greenPdf;
+      final dangerBackground = danger.toLowerCase() == 'high'
+          ? paleRed
+          : danger.toLowerCase() == 'medium'
+              ? paleAmber
+              : paleGreen;
+
+      pw.Widget sectionTitle(String title) {
+        return pw.Padding(
+          padding: const pw.EdgeInsets.only(bottom: 8),
+          child: pw.Text(
+            title.toUpperCase(),
+            style: pw.TextStyle(
+              fontSize: 10,
+              fontWeight: pw.FontWeight.bold,
+              color: blue,
+              letterSpacing: 1.1,
+            ),
           ),
         );
+      }
+
+      pw.Widget statCard(
+        String label,
+        String value,
+        PdfColor valueColor,
+        PdfColor background,
+      ) {
+        return pw.Expanded(
+          child: pw.Container(
+            padding: const pw.EdgeInsets.all(11),
+            decoration: pw.BoxDecoration(
+              color: background,
+              borderRadius: pw.BorderRadius.circular(9),
+              border: pw.Border.all(color: lightBlue, width: 0.6),
+            ),
+            child: pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Text(
+                  label.toUpperCase(),
+                  style: pw.TextStyle(
+                    fontSize: 7,
+                    color: grey,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+                pw.SizedBox(height: 5),
+                pw.Text(
+                  value,
+                  maxLines: 2,
+                  style: pw.TextStyle(
+                    fontSize: 15,
+                    color: valueColor,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      pw.Widget infoRow(String label, String value) {
+        return pw.Padding(
+          padding: const pw.EdgeInsets.only(bottom: 7),
+          child: pw.Row(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              pw.SizedBox(
+                width: 105,
+                child: pw.Text(
+                  label,
+                  style: pw.TextStyle(fontSize: 9, color: grey),
+                ),
+              ),
+              pw.Expanded(
+                child: pw.Text(
+                  value,
+                  style: pw.TextStyle(
+                    fontSize: 9,
+                    color: ink,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      pdf.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.fromLTRB(30, 28, 30, 26),
+          build: (context) {
+            return pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                // Branded report header
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: pw.CrossAxisAlignment.center,
+                  children: [
+                    pw.Text(
+                      'PESTGUARD',
+                      style: pw.TextStyle(
+                        fontSize: 18,
+                        fontWeight: pw.FontWeight.bold,
+                        color: blue,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                    pw.Text(
+                      'AI CROP PROTECTION',
+                      style: pw.TextStyle(
+                        fontSize: 8,
+                        fontWeight: pw.FontWeight.bold,
+                        color: grey,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ],
+                ),
+                pw.SizedBox(height: 9),
+                pw.Container(height: 2, color: blue),
+                pw.SizedBox(height: 17),
+
+                pw.Text(
+                  'Pest Detection Report',
+                  style: pw.TextStyle(
+                    fontSize: 22,
+                    fontWeight: pw.FontWeight.bold,
+                    color: ink,
+                  ),
+                ),
+                pw.SizedBox(height: 4),
+                pw.Text(
+                  'A summary of one AI crop-image scan and its recommended next steps.',
+                  style: pw.TextStyle(fontSize: 9, color: grey),
+                ),
+                pw.SizedBox(height: 16),
+
+                sectionTitle('Detection details'),
+                pw.Container(
+                  width: double.infinity,
+                  padding: const pw.EdgeInsets.all(13),
+                  decoration: pw.BoxDecoration(
+                    color: paleBlue,
+                    borderRadius: pw.BorderRadius.circular(10),
+                    border: pw.Border.all(color: lightBlue),
+                  ),
+                  child: pw.Column(
+                    children: [
+                      infoRow(
+                        'Pest detected',
+                        record.detected ? record.pest : 'No pest detected',
+                      ),
+                      infoRow('Scan date and time', date),
+                      infoRow(
+                        'Detection status',
+                        record.detected ? 'Pest found' : 'No pest found',
+                      ),
+                      infoRow('Hardware status', record.hardware),
+                    ],
+                  ),
+                ),
+                pw.SizedBox(height: 15),
+
+                sectionTitle('Analysis overview'),
+                pw.Row(
+                  children: [
+                    statCard(
+                      'Confidence',
+                      '${confidence.toStringAsFixed(1)}%',
+                      blue,
+                      paleBlue,
+                    ),
+                    pw.SizedBox(width: 9),
+                    statCard(
+                      'Danger level',
+                      danger,
+                      dangerColor,
+                      dangerBackground,
+                    ),
+                    pw.SizedBox(width: 9),
+                    statCard(
+                      'Pest type',
+                      info['type']!,
+                      darkBlue,
+                      paleGrey,
+                    ),
+                  ],
+                ),
+                pw.SizedBox(height: 14),
+
+                sectionTitle('Confidence analysis'),
+                pw.Container(
+                  width: double.infinity,
+                  padding: const pw.EdgeInsets.all(12),
+                  decoration: pw.BoxDecoration(
+                    color: paleGrey,
+                    borderRadius: pw.BorderRadius.circular(9),
+                    border: pw.Border.all(color: PdfColors.grey300, width: 0.5),
+                  ),
+                  child: pw.Column(
+                    crossAxisAlignment: pw.CrossAxisAlignment.start,
+                    children: [
+                      pw.Row(
+                        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                        children: [
+                          pw.Text(
+                            'AI confidence for this scan',
+                            style: pw.TextStyle(fontSize: 9, color: ink),
+                          ),
+                          pw.Text(
+                            '${confidence.toStringAsFixed(1)}%',
+                            style: pw.TextStyle(
+                              fontSize: 10,
+                              color: blue,
+                              fontWeight: pw.FontWeight.bold,
+                            ),
+                          ),
+                        ],
+                      ),
+                      pw.SizedBox(height: 8),
+                      pw.ClipRRect(
+                        horizontalRadius: 5,
+                        verticalRadius: 5,
+                        child: pw.Row(
+                          children: [
+                            pw.Expanded(
+                              flex: confidenceFlex,
+                              child: pw.Container(height: 11, color: blue),
+                            ),
+                            pw.Expanded(
+                              flex: remainingFlex,
+                              child: pw.Container(
+                                height: 11,
+                                color: PdfColors.grey300,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      pw.SizedBox(height: 5),
+                      pw.Text(
+                        'This bar represents the confidence of this individual detection, not previous scans.',
+                        style: pw.TextStyle(fontSize: 7, color: grey),
+                      ),
+                    ],
+                  ),
+                ),
+                pw.SizedBox(height: 15),
+
+                sectionTitle('Crop damage information'),
+                pw.Container(
+                  width: double.infinity,
+                  padding: const pw.EdgeInsets.all(12),
+                  decoration: pw.BoxDecoration(
+                    color: PdfColors.white,
+                    borderRadius: pw.BorderRadius.circular(9),
+                    border: pw.Border.all(color: PdfColors.grey300, width: 0.6),
+                  ),
+                  child: pw.Column(
+                    crossAxisAlignment: pw.CrossAxisAlignment.start,
+                    children: [
+                      infoRow('Affected crops', info['crop']!),
+                      infoRow('Possible damage', info['damage']!),
+                    ],
+                  ),
+                ),
+                pw.SizedBox(height: 14),
+
+                sectionTitle('Prevention method'),
+                pw.Container(
+                  width: double.infinity,
+                  padding: const pw.EdgeInsets.all(13),
+                  decoration: pw.BoxDecoration(
+                    color: paleGreen,
+                    borderRadius: pw.BorderRadius.circular(9),
+                    border: pw.Border.all(
+                      color: PdfColor.fromInt(0xFFCBE8D3),
+                    ),
+                  ),
+                  child: pw.Text(
+                    info['action']!,
+                    style: pw.TextStyle(
+                      fontSize: 9,
+                      color: ink,
+                      lineSpacing: 3,
+                    ),
+                  ),
+                ),
+
+                pw.Spacer(),
+                pw.Container(height: 1, color: lightBlue),
+                pw.SizedBox(height: 8),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text(
+                      'PESTGUARD  •  AI-POWERED CROP PROTECTION',
+                      style: pw.TextStyle(
+                        fontSize: 7,
+                        color: grey,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                    pw.Text(
+                      'Individual scan report',
+                      style: pw.TextStyle(fontSize: 7, color: grey),
+                    ),
+                  ],
+                ),
+                pw.SizedBox(height: 6),
+                pw.Text(
+                  'AI identification and confidence are estimates. Inspect the crop and confirm the pest before taking action.',
+                  style: pw.TextStyle(fontSize: 7, color: grey),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+
+      final bytes = await pdf.save();
+      final blob = html.Blob([bytes], 'application/pdf');
+      final url = html.Url.createObjectUrlFromBlob(blob);
+
+      final safeName = record.pest.replaceAll(
+        RegExp(r'[^a-zA-Z0-9]+'),
+        '_',
+      );
+      final timestamp = DateFormat('yyyyMMdd_HHmmss').format(record.date);
+      final anchor = html.AnchorElement(href: url)
+        ..download = 'PestGuard_${safeName}_$timestamp.pdf'
+        ..style.display = 'none';
+
+      html.document.body?.children.add(anchor);
+      anchor.click();
+      anchor.remove();
+
+      Future.delayed(const Duration(seconds: 2), () {
+        html.Url.revokeObjectUrl(url);
       });
-      _showMessage('AI analysis completed.');
-    } catch (error) {
-      debugPrint('Roboflow scan failed: $error');
-      if (!mounted) return;
-      setState(() {
-        _isPreparing = false;
-        _scanMessage = 'Could not complete AI analysis: $error';
-      });
-      _showMessage('AI analysis failed. Check that the backend is running.');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Individual PestGuard PDF report downloaded.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('PDF download failed: $e')),
+        );
+      }
     }
   }
 
-  void _showMessage(String message) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+  Future<void> checkConnections() async {
+    try {
+      final response = await http
+          .get(Uri.parse('$backendUrl/health'))
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        backendOnline = data['status'] == 'online' || data['status'] == 'healthy';
+      } else {
+        backendOnline = false;
+      }
+    } catch (_) {
+      backendOnline = false;
+    }
+
+    try {
+      final response = await http
+          .get(Uri.parse('$backendUrl/hardware/status'))
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        hardwareOnline = data['connected'] == true;
+      } else {
+        hardwareOnline = false;
+      }
+    } catch (_) {
+      hardwareOnline = false;
+    }
+
+    if (mounted) setState(() {});
   }
 
-  void _clearImage() {
-    setState(() {
-      _selectedImage = null;
-      _resultText = null;
-      _scanMessage = 'Choose a crop image to run AI detection.';
-    });
+  Future<void> configureHardwareIp(String ip) async {
+    final cleaned = ip.trim();
+
+    try {
+      final response = await http.post(
+        Uri.parse('$backendUrl/hardware/config'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'ip': cleaned}),
+      ).timeout(const Duration(seconds: 5));
+
+      final data = jsonDecode(response.body);
+
+      if (response.statusCode != 200 || data['success'] != true) {
+        throw Exception(data['error'] ?? 'Could not save IP.');
+      }
+
+      hardwareIp = cleaned;
+
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('pestguard_hardware_ip', cleaned);
+
+      await checkConnections();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('NodeMCU IP saved.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('IP update failed: $e')),
+        );
+      }
+    }
+  }
+
+  // EXISTING HISTORY PDF EXPORT
+
+  Future<void> exportReport() async {
+    final pdf = pw.Document();
+
+    pdf.addPage(
+      pw.MultiPage(
+        build: (context) => [
+          pw.Header(
+            level: 0,
+            child: pw.Text('PestGuard Detection Report'),
+          ),
+          pw.Text(
+            'Generated: ${DateFormat('dd MMM yyyy, hh:mm a').format(DateTime.now())}',
+          ),
+          pw.SizedBox(height: 18),
+          pw.Text('Total scans: ${history.length}'),
+          pw.Text(
+            'Pest detections: ${history.where((r) => r.detected).length}',
+          ),
+          pw.SizedBox(height: 18),
+          if (history.isEmpty)
+            pw.Text('No scans have been recorded.')
+          else
+            pw.TableHelper.fromTextArray(
+              headers: ['Pest', 'Confidence', 'Result', 'Date'],
+              data: history.map((r) => [
+                r.pest,
+                '${r.confidence.toStringAsFixed(1)}%',
+                r.detected ? 'Detected' : 'Not detected',
+                DateFormat('dd/MM/yy HH:mm').format(r.date),
+              ]).toList(),
+            ),
+          pw.SizedBox(height: 20),
+          pw.Text(
+            'AI results are estimates. Confirm findings by inspecting the crop.',
+          ),
+        ],
+      ),
+    );
+
+    await Printing.layoutPdf(
+      onLayout: (_) async => pdf.save(),
+      name: 'PestGuard_Report.pdf',
+    );
+  }
+
+  Future<void> clearHistory() async {
+    history.clear();
+    await saveHistory();
+    if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
     final pages = [
-      DashboardPage(
-        onStartScan: () => setState(() => _selectedIndex = 1),
-        onOpenHistory: () => setState(() => _selectedIndex = 2),
-        scanCount: _history.length,
-        hasImage: _selectedImage != null,
-      ),
-      ScanPage(
-        image: _selectedImage,
-        isPreparing: _isPreparing,
-        message: _scanMessage,
-        resultText: _resultText,
-        onGallery: () => _pickImage(ImageSource.gallery),
-        onCamera: () => _pickImage(ImageSource.camera),
-        onPrepare: _prepareScan,
-        onClear: _clearImage,
-      ),
-      HistoryPage(records: _history),
-      const SettingsPage(),
+      dashboardPage(),
+      scannerPage(),
+      historyPage(),
+      analyticsPage(),
+      settingsPage(),
     ];
 
     return Scaffold(
       body: SafeArea(
-        child: IndexedStack(index: _selectedIndex, children: pages),
+        child: loading
+            ? const Center(child: CircularProgressIndicator())
+            : pages[pageIndex],
       ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
+        selectedIndex: pageIndex,
         onDestinationSelected: (index) {
-          setState(() => _selectedIndex = index);
+          setState(() => pageIndex = index);
         },
         backgroundColor: Colors.white,
-        indicatorColor: AppColors.mint,
-        elevation: 8,
+        indicatorColor: mint,
         destinations: const [
           NavigationDestination(
-            icon: Icon(Icons.grid_view_rounded),
-            selectedIcon: Icon(Icons.grid_view_rounded),
+            icon: Icon(Icons.dashboard_outlined),
+            selectedIcon: Icon(Icons.dashboard),
             label: 'Home',
           ),
           NavigationDestination(
-            icon: Icon(Icons.center_focus_strong_rounded),
-            selectedIcon: Icon(Icons.center_focus_strong_rounded),
+            icon: Icon(Icons.document_scanner_outlined),
+            selectedIcon: Icon(Icons.document_scanner),
             label: 'Scan',
           ),
           NavigationDestination(
-            icon: Icon(Icons.history_rounded),
-            selectedIcon: Icon(Icons.history_rounded),
+            icon: Icon(Icons.history),
             label: 'History',
           ),
           NavigationDestination(
-            icon: Icon(Icons.tune_rounded),
-            selectedIcon: Icon(Icons.tune_rounded),
+            icon: Icon(Icons.analytics_outlined),
+            label: 'Analytics',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
             label: 'Settings',
           ),
         ],
       ),
     );
-  }
-}
+  }  Widget dashboardPage() {
+    final detectedCount = history.where((r) => r.detected).length;
 
-class DashboardPage extends StatelessWidget {
-  const DashboardPage({
-    super.key,
-    required this.onStartScan,
-    required this.onOpenHistory,
-    required this.scanCount,
-    required this.hasImage,
-  });
-
-  final VoidCallback onStartScan;
-  final VoidCallback onOpenHistory;
-  final int scanCount;
-  final bool hasImage;
-
-  @override
-  Widget build(BuildContext context) {
-    return CustomScrollView(
-      slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
-          sliver: SliverList(
-            delegate: SliverChildListDelegate([
-              const _TopBar(),
-              const SizedBox(height: 24),
-              const _WelcomeHeader(),
-              const SizedBox(height: 22),
-              _HeroCard(onTap: onStartScan),
-              const SizedBox(height: 22),
-              const _SectionHeading(
-                title: 'Your overview',
-                subtitle: 'A quick look at your protection workspace',
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: _MetricCard(
-                      icon: Icons.document_scanner_outlined,
-                      title: 'Scans',
-                      value: '$scanCount',
-                      caption: 'Completed analyses',
-                      color: AppColors.green,
-                    ),
-                  ),
-                  SizedBox(width: 12),
-                  Expanded(
-                    child: _MetricCard(
-                      icon: hasImage
-                          ? Icons.image_outlined
-                          : Icons.add_photo_alternate_outlined,
-                      title: 'Crop status',
-                      value: hasImage ? 'Image ready' : 'Add an image',
-                      caption: hasImage
-                          ? 'Ready for review'
-                          : 'Start with a photo',
-                      color: AppColors.blue,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 22),
-              _SectionHeading(
-                title: 'Quick actions',
-                subtitle: 'Start with one simple step',
-                trailing: TextButton(
-                  onPressed: onOpenHistory,
-                  child: const Text('View history'),
-                ),
-              ),
-              const SizedBox(height: 10),
-              _QuickActionTile(
-                icon: Icons.add_a_photo_outlined,
-                title: 'Scan a crop image',
-                subtitle: 'Choose a photo from your device',
-                onTap: onStartScan,
-              ),
-              const SizedBox(height: 10),
-              const _InfoBanner(),
-              const SizedBox(height: 22),
-              const _SectionHeading(
-                title: 'How PestGuard works',
-                subtitle: 'A simple workflow for crop monitoring',
-              ),
-              const SizedBox(height: 12),
-              const _StepTile(
-                number: '01',
-                title: 'Capture or upload',
-                description: 'Add a clear photo of the crop or insect.',
-                icon: Icons.add_photo_alternate_outlined,
-              ),
-              const _StepTile(
-                number: '02',
-                title: 'AI analysis',
-                description: 'A connected model can inspect the image.',
-                icon: Icons.auto_awesome_outlined,
-              ),
-              const _StepTile(
-                number: '03',
-                title: 'Review guidance',
-                description: 'Read the result and crop-risk information.',
-                icon: Icons.assignment_turned_in_outlined,
-              ),
-            ]),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _TopBar extends StatelessWidget {
-  const _TopBar();
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Container(
-          height: 42,
-          width: 42,
-          decoration: BoxDecoration(
-            color: AppColors.forest,
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: const Icon(Icons.eco_rounded, color: Colors.white, size: 24),
-        ),
-        const SizedBox(width: 10),
-        const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'PESTGUARD',
-              style: TextStyle(
-                fontSize: 15,
-                letterSpacing: 1.5,
-                fontWeight: FontWeight.w900,
-                color: AppColors.forest,
-              ),
-            ),
-            Text(
-              'SMART CROP PROTECTION',
-              style: TextStyle(
-                fontSize: 9,
-                letterSpacing: 1.1,
-                color: AppColors.muted,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ],
-        ),
-        const Spacer(),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: const Color(0xFFFFF5E4),
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: const Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.circle, size: 8, color: AppColors.amber),
-              SizedBox(width: 6),
-              Text(
-                'AI offline',
-                style: TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _WelcomeHeader extends StatelessWidget {
-  const _WelcomeHeader();
-
-  @override
-  Widget build(BuildContext context) {
-    return const Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'Good day, Farmer',
-          style: TextStyle(
-            fontSize: 27,
-            fontWeight: FontWeight.w800,
-            color: AppColors.ink,
-            letterSpacing: -0.7,
-          ),
-        ),
-        SizedBox(height: 5),
-        Text(
-          'Keep an eye on your crops, one scan at a time.',
-          style: TextStyle(color: AppColors.muted, fontSize: 14),
-        ),
-      ],
-    );
-  }
-}
-
-class _HeroCard extends StatelessWidget {
-  const _HeroCard({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [AppColors.forest, Color(0xFF286447)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(26),
-        boxShadow: [
-          BoxShadow(
-            color: AppColors.forest.withValues(alpha: 0.18),
-            blurRadius: 22,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
-      child: Stack(
-        children: [
-          Positioned(
-            right: -12,
-            top: -12,
-            child: Icon(
-              Icons.spa_rounded,
-              size: 135,
-              color: Colors.white.withValues(alpha: 0.07),
-            ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 11,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.13),
-                  borderRadius: BorderRadius.circular(30),
-                ),
-                child: const Text(
-                  'CROP CARE • AI ASSISTED',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 18),
-              const Text(
-                'A healthier field\nstarts with awareness.',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 25,
-                  height: 1.15,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                ),
-              ),
-              const SizedBox(height: 9),
-              Text(
-                'Prepare a crop image for pest analysis.',
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.78),
-                  fontSize: 13,
-                ),
-              ),
-              const SizedBox(height: 20),
-              FilledButton.icon(
-                onPressed: onTap,
-                icon: const Icon(Icons.center_focus_strong_rounded, size: 18),
-                label: const Text('Prepare an image'),
-                style: FilledButton.styleFrom(
-                  backgroundColor: Colors.white,
-                  foregroundColor: AppColors.forest,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 17,
-                    vertical: 14,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SectionHeading extends StatelessWidget {
-  const _SectionHeading({
-    required this.title,
-    required this.subtitle,
-    this.trailing,
-  });
-
-  final String title;
-  final String subtitle;
-  final Widget? trailing;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                title,
-                style: const TextStyle(
-                  color: AppColors.ink,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(height: 3),
-              Text(
-                subtitle,
-                style: const TextStyle(color: AppColors.muted, fontSize: 12),
-              ),
-            ],
-          ),
-        ),
-        ?trailing,
-      ],
-    );
-  }
-}
-
-class _MetricCard extends StatelessWidget {
-  const _MetricCard({
-    required this.icon,
-    required this.title,
-    required this.value,
-    required this.caption,
-    required this.color,
-  });
-
-  final IconData icon;
-  final String title;
-  final String value;
-  final String caption;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: AppColors.line),
-      ),
+    return pageLayout(
+      title: 'PestGuard',
+      subtitle: 'AI-powered crop protection',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            height: 36,
-            width: 36,
+            width: double.infinity,
+            padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(
-              color: color.withValues(alpha: 0.10),
-              borderRadius: BorderRadius.circular(11),
+              color: forest,
+              borderRadius: BorderRadius.circular(22),
             ),
-            child: Icon(icon, color: color, size: 19),
-          ),
-          const SizedBox(height: 13),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              color: AppColors.ink,
-              fontSize: 21,
-              fontWeight: FontWeight.w800,
-            ),
-          ),
-          Text(
-            title,
-            style: const TextStyle(
-              color: AppColors.ink,
-              fontWeight: FontWeight.w700,
-              fontSize: 12,
-            ),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            caption,
-            style: const TextStyle(color: AppColors.muted, fontSize: 10),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _QuickActionTile extends StatelessWidget {
-  const _QuickActionTile({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(18),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(18),
-        child: Container(
-          padding: const EdgeInsets.all(15),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: AppColors.line),
-          ),
-          child: Row(
-            children: [
-              Container(
-                height: 45,
-                width: 45,
-                decoration: BoxDecoration(
-                  color: AppColors.mint,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Icon(
-                  Icons.add_a_photo_outlined,
-                  color: AppColors.forest,
-                ),
-              ),
-              const SizedBox(width: 13),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(
-                        fontWeight: FontWeight.w700,
-                        color: AppColors.ink,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      subtitle,
-                      style: const TextStyle(
-                        color: AppColors.muted,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const Icon(Icons.arrow_forward_ios_rounded, size: 15),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _InfoBanner extends StatelessWidget {
-  const _InfoBanner();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFF5E4),
-        borderRadius: BorderRadius.circular(17),
-        border: Border.all(color: const Color(0xFFF6E5C5)),
-      ),
-      child: const Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.info_outline_rounded, color: Color(0xFFB77A1B)),
-          SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              'Upload a crop or insect image and run it through the connected Roboflow backend.',
-              style: TextStyle(
-                color: Color(0xFF79551E),
-                fontSize: 12,
-                height: 1.4,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _StepTile extends StatelessWidget {
-  const _StepTile({
-    required this.number,
-    required this.title,
-    required this.description,
-    required this.icon,
-  });
-
-  final String number;
-  final String title;
-  final String description;
-  final IconData icon;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Row(
-        children: [
-          Container(
-            height: 43,
-            width: 43,
-            decoration: BoxDecoration(
-              color: AppColors.mint,
-              borderRadius: BorderRadius.circular(13),
-            ),
-            child: Icon(icon, color: AppColors.forest, size: 20),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  '$number  $title',
-                  style: const TextStyle(
-                    color: AppColors.ink,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 13,
+                const Text(
+                  'SMART FARMING',
+                  style: TextStyle(
+                    color: Color(0xFFBCE3C8),
+                    letterSpacing: 2,
+                    fontWeight: FontWeight.bold,
                   ),
                 ),
-                const SizedBox(height: 3),
-                Text(
-                  description,
-                  style: const TextStyle(color: AppColors.muted, fontSize: 11),
+                const SizedBox(height: 12),
+                const Text(
+                  'Detect pests.\nProtect crops.',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 28,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Analyse crop images using AI and monitor your hardware.',
+                  style: TextStyle(color: Colors.white70),
+                ),
+                const SizedBox(height: 20),
+                FilledButton.icon(
+                  onPressed: startLiveCamera,
+                  icon: const Icon(Icons.add_a_photo),
+                  label: const Text('Start a new scan'),
                 ),
               ],
             ),
+          ),
+          const SizedBox(height: 20),
+          Row(
+            children: [
+              Expanded(
+                child: metricCard(
+                  'Total scans',
+                  '${history.length}',
+                  Icons.image_search,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: metricCard(
+                  'Pests found',
+                  '$detectedCount',
+                  Icons.bug_report,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 20),
+          const SectionTitle('System status'),
+          statusTile('AI backend', backendOnline),
+          statusTile('NodeMCU hardware', hardwareOnline),
+          const SizedBox(height: 20),
+          const SectionTitle('Recent activity'),
+          const SizedBox(height: 10),
+          if (history.isEmpty)
+            emptyState('No scans yet', 'Your scan history will appear here.')
+          else
+            ...history.take(3).map(historyTile),
+          OutlinedButton.icon(
+            onPressed: () => setState(() => pageIndex = 2),
+            icon: const Icon(Icons.history),
+            label: const Text('View all history'),
           ),
         ],
       ),
     );
   }
-}
 
-class ScanPage extends StatelessWidget {
-  const ScanPage({
-    super.key,
-    required this.image,
-    required this.isPreparing,
-    required this.message,
-    required this.resultText,
-    required this.onGallery,
-    required this.onCamera,
-    required this.onPrepare,
-    required this.onClear,
-  });
+  Widget scannerPage() {
+    final result = detection;
+    final detected = result?['detected'] == true;
+    final pest = result?['pest']?.toString() ?? '';
+    final confidence = (result?['confidence'] ?? 0).toDouble();
+    final info = getPestInfo(pest);
 
-  final XFile? image;
-  final bool isPreparing;
-  final String message;
-  final String? resultText;
-  final VoidCallback onGallery;
-  final VoidCallback onCamera;
-  final VoidCallback onPrepare;
-  final VoidCallback onClear;
+    final cameraReady = cameraController != null &&
+        cameraController!.value.isInitialized;
 
-  @override
-  Widget build(BuildContext context) {
-    return CustomScrollView(
-      slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 30),
-          sliver: SliverList(
-            delegate: SliverChildListDelegate([
-              const _PageHeader(
-                eyebrow: 'IMAGE WORKSPACE',
-                title: 'Crop scanner',
-                subtitle: 'Add a clear image to prepare your pest scan.',
+    return pageLayout(
+      title: 'AI Scanner',
+      subtitle: 'Capture a crop image or upload one for analysis',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: double.infinity,
+            height: 280,
+            decoration: BoxDecoration(
+              color: const Color(0xFFEAF0E9),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: const Color(0xFFDCE6DC)),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: cameraReady
+                ? CameraPreview(cameraController!)
+                : selectedImageBytes != null
+                    ? Image.memory(
+                        selectedImageBytes!,
+                        fit: BoxFit.contain,
+                      )
+                    : cameraInitializing
+                        ? const Center(
+                            child: CircularProgressIndicator(),
+                          )
+                        : const Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(
+                                Icons.add_photo_alternate_outlined,
+                                size: 52,
+                                color: green,
+                              ),
+                              SizedBox(height: 8),
+                              Text(
+                                'No image selected',
+                                style: TextStyle(color: muted),
+                              ),
+                            ],
+                          ),
+          ),
+          const SizedBox(height: 14),
+
+          if (cameraReady) ...[
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: scanning ? null : captureLiveImage,
+                icon: const Icon(Icons.camera),
+                label: const Text('CAPTURE IMAGE'),
               ),
-              const SizedBox(height: 22),
-              Container(
-                padding: const EdgeInsets.all(17),
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(23),
-                  border: Border.all(color: AppColors.line),
+            ),
+          ] else if (selectedImageBytes != null) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: scanning ? null : retakeLiveImage,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Retake'),
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        const Expanded(
-                          child: Text(
-                            'Image preview',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 17,
-                              color: AppColors.ink,
-                            ),
-                          ),
-                        ),
-                        if (image != null)
-                          TextButton.icon(
-                            onPressed: onClear,
-                            icon: const Icon(Icons.close, size: 16),
-                            label: const Text('Remove'),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    _ImagePreview(image: image),
-                    const SizedBox(height: 16),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: onGallery,
-                            icon: const Icon(Icons.photo_library_outlined),
-                            label: const Text('Gallery'),
-                            style: OutlinedButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: onCamera,
-                            icon: const Icon(Icons.camera_alt_outlined),
-                            label: const Text('Camera'),
-                            style: OutlinedButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 13),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: isPreparing ? null : onPrepare,
-                        icon: isPreparing
-                            ? const SizedBox(
-                                height: 17,
-                                width: 17,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: Colors.white,
-                                ),
-                              )
-                            : const Icon(Icons.auto_awesome_rounded),
-                        label: Text(
-                          isPreparing
-                              ? 'Analysing image...'
-                              : 'Run AI detection',
-                        ),
-                        style: FilledButton.styleFrom(
-                          backgroundColor: AppColors.forest,
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                        ),
-                      ),
-                    ),
-                  ],
+                const SizedBox(width: 10),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: scanning ? null : runDetection,
+                    icon: const Icon(Icons.search),
+                    label: const Text('ANALYSE IMAGE'),
+                  ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              _StatusCard(message: message),
-              if (resultText != null) ...[
-                const SizedBox(height: 16),
-                _DetectionResultCard(resultText: resultText!),
               ],
-              const SizedBox(height: 16),
-              const _GuidanceCard(),
-            ]),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _ImagePreview extends StatelessWidget {
-  const _ImagePreview({required this.image});
-
-  final XFile? image;
-
-  @override
-  Widget build(BuildContext context) {
-    if (image == null) {
-      return Container(
-        height: 245,
-        width: double.infinity,
-        decoration: BoxDecoration(
-          color: const Color(0xFFF0F5F0),
-          borderRadius: BorderRadius.circular(17),
-          border: Border.all(
-            color: const Color(0xFFDCE8DE),
-            style: BorderStyle.solid,
-          ),
-        ),
-        child: const Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              Icons.add_photo_alternate_outlined,
-              size: 48,
-              color: AppColors.green,
             ),
-            SizedBox(height: 12),
-            Text(
-              'No image selected',
-              style: TextStyle(
-                color: AppColors.ink,
-                fontWeight: FontWeight.w700,
+          ] else ...[
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: scanning || cameraInitializing
+                    ? null
+                    : startLiveCamera,
+                icon: const Icon(Icons.videocam),
+                label: Text(
+                  cameraInitializing ? 'Opening camera...' : 'OPEN LIVE CAMERA',
+                ),
               ),
-            ),
-            SizedBox(height: 4),
-            Text(
-              'Choose a photo from gallery or camera',
-              style: TextStyle(color: AppColors.muted, fontSize: 11),
             ),
           ],
-        ),
+
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: scanning ? null : () => chooseImage(ImageSource.gallery),
+                  icon: const Icon(Icons.photo_library_outlined),
+                  label: const Text('Gallery'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: scanning ? null : () => chooseImage(ImageSource.camera),
+                  icon: const Icon(Icons.camera_alt_outlined),
+                  label: const Text('Camera capture'),
+                ),
+              ),
+            ],
+          ),
+
+          if (selectedImageBytes != null && !cameraReady) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: scanning ? null : runDetection,
+                icon: scanning
+                    ? const SizedBox(
+                        height: 18,
+                        width: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.search),
+                label: Text(
+                  scanning ? 'Analysing...' : 'ANALYSE IMAGE',
+                ),
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 12),
+          Text(
+            statusMessage,
+            style: const TextStyle(color: muted),
+          ),
+          if (errorMessage != null)
+            Card(
+              color: const Color(0xFFFFE8E5),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  errorMessage!,
+                  style: const TextStyle(color: Colors.red),
+                ),
+              ),
+            ),
+          if (result != null) ...[
+            const SizedBox(height: 18),
+            const SectionTitle('Detection report'),
+            const SizedBox(height: 10),
+            metricCard(
+              'Pest name',
+              detected ? pest : 'No pest detected',
+              Icons.bug_report,
+            ),
+            metricCard(
+              'Confidence',
+              '${confidence.toStringAsFixed(1)}%',
+              Icons.analytics,
+            ),
+            if (detected) ...[
+              const SizedBox(height: 12),
+              const SectionTitle('Pest information'),
+              detailRow('Pest type', info['type']!),
+              detailRow('Danger level', info['danger']!),
+              detailRow('Affected crops', info['crop']!),
+              detailRow('Possible damage', info['damage']!),
+              detailRow('Suggested action', info['action']!),
+            ],
+            const SizedBox(height: 10),
+            statusTile('NodeMCU response', hardwareOnline),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget historyPage() {
+    return pageLayout(
+      title: 'Scan History',
+      subtitle: '${history.length} saved records',
+      trailing: IconButton(
+        tooltip: 'Export PDF',
+        onPressed: exportReport,
+        icon: const Icon(Icons.picture_as_pdf_outlined),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (history.isEmpty)
+            emptyState(
+              'No scan history',
+              'Run your first AI scan to create a record.',
+            )
+          else ...[
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: exportReport,
+                    icon: const Icon(Icons.picture_as_pdf),
+                    label: const Text('Export PDF'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: clearHistory,
+                    icon: const Icon(Icons.delete_outline),
+                    label: const Text('Clear history'),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            ...history.map(historyTile),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // CONFIDENCE GRAPH
+
+  Widget confidenceGraph() {
+    final records = history.take(10).toList().reversed.toList();
+
+    if (records.isEmpty) {
+      return emptyState(
+        'No confidence data',
+        'The graph will appear after your first scan.',
       );
     }
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(17),
-      child: SizedBox(
-        height: 270,
-        width: double.infinity,
-        child: kIsWeb
-            ? Image.network(
-                image!.path,
-                fit: BoxFit.cover,
-                errorBuilder: (context, error, stackTrace) =>
-                    const _ImageLoadError(),
-              )
-            : Image.file(
-                File(image!.path),
-                fit: BoxFit.cover,
-                errorBuilder: (context, error, stackTrace) =>
-                    const _ImageLoadError(),
-              ),
-      ),
-    );
-  }
-}
-
-class _ImageLoadError extends StatelessWidget {
-  const _ImageLoadError();
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      color: AppColors.mint,
-      alignment: Alignment.center,
-      child: const Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.broken_image_outlined, color: AppColors.forest, size: 36),
-          SizedBox(height: 8),
-          Text(
-            'This image could not be displayed.',
-            style: TextStyle(color: AppColors.forest),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _DetectionResultCard extends StatelessWidget {
-  const _DetectionResultCard({required this.resultText});
-
-  final String resultText;
-
-  @override
-  Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: AppColors.line),
+        border: Border.all(color: const Color(0xFFE5ECE5)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          const Text(
+            'Confidence level (%)',
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              color: forest,
+              fontSize: 16,
+            ),
+          ),
+          const SizedBox(height: 18),
+          SizedBox(
+            height: 190,
+            width: double.infinity,
+            child: CustomPaint(
+              painter: ConfidenceGraphPainter(
+                values: records
+                    .map(
+                      (record) => record.confidence
+                          .clamp(0, 100)
+                          .toDouble(),
+                    )
+                    .toList(),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            'Showing the latest ${records.length} scans, from oldest to newest.',
+            style: const TextStyle(color: muted, fontSize: 11),
+          ),
+        ],
+      ),
+    );
+  }  Widget analyticsPage() {
+    final detected = history.where((r) => r.detected).toList();
+    final noPest = history.length - detected.length;
+    final counts = <String, int>{};
+
+    for (final record in detected) {
+      counts[record.pest] = (counts[record.pest] ?? 0) + 1;
+    }
+
+    final sorted = counts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    return pageLayout(
+      title: 'Analytics',
+      subtitle: 'Your pest detection overview',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
             children: [
-              Icon(Icons.verified_outlined, color: AppColors.green),
-              SizedBox(width: 8),
-              Text(
-                'Roboflow response',
-                style: TextStyle(
-                  color: AppColors.forest,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w800,
+              Expanded(
+                child: metricCard(
+                  'Total scans',
+                  '${history.length}',
+                  Icons.search,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: metricCard(
+                  'Pests found',
+                  '${detected.length}',
+                  Icons.bug_report,
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          SelectableText(
-            resultText,
-            style: const TextStyle(
-              color: AppColors.ink,
-              fontSize: 11,
-              height: 1.45,
-              fontFamily: 'monospace',
-            ),
+          const SizedBox(height: 12),
+          metricCard(
+            'No-pest scans',
+            '$noPest',
+            Icons.check_circle_outline,
+          ),
+          const SizedBox(height: 22),
+          const SectionTitle('Confidence level graph'),
+          const SizedBox(height: 12),
+          confidenceGraph(),
+          const SizedBox(height: 22),
+          const SectionTitle('Pest frequency'),
+          const SizedBox(height: 12),
+          if (sorted.isEmpty)
+            emptyState(
+              'No pest data yet',
+              'Pest statistics appear after detection.',
+            )
+          else
+            ...sorted.map((entry) {
+              final ratio = entry.value / detected.length;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Expanded(child: Text(entry.key)),
+                        Text('${entry.value} scans'),
+                      ],
+                    ),
+                    const SizedBox(height: 7),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: LinearProgressIndicator(
+                        value: ratio,
+                        minHeight: 10,
+                        backgroundColor: mint,
+                        color: green,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          const Text(
+            'Statistics are calculated from scans saved on this device.',
+            style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
       ),
     );
   }
-}
 
-class _StatusCard extends StatelessWidget {
-  const _StatusCard({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(15),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFF5E4),
-        borderRadius: BorderRadius.circular(17),
-      ),
-      child: Row(
+  Widget settingsPage() {
+    return pageLayout(
+      title: 'Settings',
+      subtitle: 'Configure your PestGuard system',
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Icon(Icons.info_outline_rounded, color: AppColors.amber),
-          const SizedBox(width: 10),
-          Expanded(
+          const SectionTitle('Backend connection'),
+          const SizedBox(height: 10),
+          statusTile('Flask backend', backendOnline),
+          const Text(
+            backendUrl,
+            style: TextStyle(color: muted, fontSize: 12),
+          ),
+          const SizedBox(height: 22),
+          const SectionTitle('NodeMCU configuration'),
+          const SizedBox(height: 8),
+          TextField(
+            controller: ipController,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'NodeMCU IP address',
+              hintText: '192.168.137.145',
+              border: OutlineInputBorder(),
+              prefixIcon: Icon(Icons.router),
+            ),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: () => configureHardwareIp(ipController.text),
+              icon: const Icon(Icons.save),
+              label: const Text('Save hardware IP'),
+            ),
+          ),
+          const SizedBox(height: 10),
+          statusTile('NodeMCU hardware', hardwareOnline),
+          Text(
+            'Current IP: $hardwareIp',
+            style: const TextStyle(color: muted, fontSize: 12),
+          ),
+          const SizedBox(height: 18),
+          OutlinedButton.icon(
+            onPressed: checkConnections,
+            icon: const Icon(Icons.refresh),
+            label: const Text('Refresh connection status'),
+          ),
+          const SizedBox(height: 24),
+          const SectionTitle('Reports and data'),
+          ListTile(
+            leading: const Icon(Icons.picture_as_pdf, color: green),
+            title: const Text('Export scan report'),
+            onTap: exportReport,
+          ),
+          ListTile(
+            leading: const Icon(Icons.delete_outline, color: red),
+            title: const Text('Clear scan history'),
+            onTap: clearHistory,
+          ),
+          const Divider(),
+          const Text(
+            'PestGuard • AI Crop Monitoring System',
+            style: TextStyle(color: muted, fontSize: 12),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget pageLayout({
+    required String title,
+    required String subtitle,
+    required Widget child,
+    Widget? trailing,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = constraints.maxWidth > 750;
+
+        return Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 950),
             child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Scan preparation',
-                  style: TextStyle(
-                    color: AppColors.forest,
-                    fontWeight: FontWeight.w800,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              style: const TextStyle(
+                                fontSize: 25,
+                                fontWeight: FontWeight.bold,
+                                color: forest,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              subtitle,
+                              style: const TextStyle(color: muted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (trailing != null) trailing,
+                    ],
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  message,
-                  style: const TextStyle(
-                    color: Color(0xFF79551E),
-                    fontSize: 12,
-                    height: 1.4,
+                Expanded(
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: wide ? 28 : 20,
+                      vertical: 10,
+                    ),
+                    child: child,
                   ),
                 ),
               ],
             ),
           ),
-        ],
-      ),
+        );
+      },
     );
   }
-}
 
-class _GuidanceCard extends StatelessWidget {
-  const _GuidanceCard();
-
-  @override
-  Widget build(BuildContext context) {
+  Widget metricCard(String title, String value, IconData icon) {
     return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(17),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(19),
-        border: Border.all(color: AppColors.line),
+        borderRadius: BorderRadius.circular(17),
+        border: Border.all(color: const Color(0xFFE5ECE5)),
       ),
-      child: const Column(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Icon(icon, color: green, size: 25),
+          const SizedBox(height: 10),
+          Text(title, style: const TextStyle(color: muted)),
+          const SizedBox(height: 4),
           Text(
-            'Tips for a useful image',
-            style: TextStyle(
-              color: AppColors.ink,
-              fontSize: 15,
-              fontWeight: FontWeight.w800,
+            value,
+            style: const TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              color: forest,
             ),
           ),
-          SizedBox(height: 12),
-          _TipRow(text: 'Keep the insect or affected leaf in focus.'),
-          _TipRow(text: 'Use natural light where possible.'),
-          _TipRow(text: 'Avoid motion blur and very distant subjects.'),
-          _TipRow(text: 'Include enough detail around the pest.'),
         ],
       ),
     );
   }
-}
 
-class _TipRow extends StatelessWidget {
-  const _TipRow({required this.text});
+  Widget statusTile(String title, bool online) {
+    return Card(
+      color: Colors.white,
+      child: ListTile(
+        leading: Icon(
+          online ? Icons.check_circle : Icons.error_outline,
+          color: online ? green : red,
+        ),
+        title: Text(title),
+        trailing: Text(
+          online ? 'Online' : 'Offline',
+          style: TextStyle(
+            color: online ? green : red,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ),
+    );
+  }
 
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 9),
-      child: Row(
+  Widget emptyState(String title, String subtitle) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(24),
+      child: Column(
         children: [
-          const Icon(Icons.check_circle, size: 16, color: AppColors.green),
-          const SizedBox(width: 9),
+          const Icon(Icons.image_search, size: 42, color: muted),
+          const SizedBox(height: 8),
+          Text(
+            title,
+            style: const TextStyle(fontWeight: FontWeight.bold),
+          ),
+          Text(
+            subtitle,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: muted),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget historyTile(ScanRecord record) {
+    return Card(
+      color: Colors.white,
+      child: ListTile(
+        leading: Icon(
+          record.detected ? Icons.bug_report : Icons.check_circle_outline,
+          color: record.detected ? red : green,
+        ),
+        title: Text(record.pest),
+        subtitle: Text(
+          '${DateFormat('dd/MM/yyyy hh:mm a').format(record.date)}'
+          '\nHardware: ${record.hardware}',
+        ),
+        isThreeLine: true,
+        trailing: Text(
+          '${record.confidence.toStringAsFixed(1)}%',
+          style: const TextStyle(fontWeight: FontWeight.bold),
+        ),
+      ),
+    );
+  }
+
+  Widget detailRow(String title, String value) {
+    Color valueColor = forest;
+    final danger = value.toLowerCase();
+
+    if (title == 'Danger level') {
+      if (danger == 'high') {
+        valueColor = red;
+      } else if (danger == 'medium') {
+        valueColor = amber;
+      } else if (danger == 'low') {
+        valueColor = green;
+      }
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 115,
+            child: Text(
+              title,
+              style: const TextStyle(color: muted),
+            ),
+          ),
           Expanded(
             child: Text(
-              text,
-              style: const TextStyle(color: AppColors.muted, fontSize: 12),
+              value,
+              style: TextStyle(
+                color: valueColor,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
         ],
@@ -1216,323 +1742,137 @@ class _TipRow extends StatelessWidget {
   }
 }
 
-class HistoryPage extends StatelessWidget {
-  const HistoryPage({super.key, required this.records});
+// CONFIDENCE GRAPH PAINTER
 
-  final List<ScanRecord> records;
+class ConfidenceGraphPainter extends CustomPainter {
+  final List<double> values;
+
+  ConfidenceGraphPainter({required this.values});
 
   @override
-  Widget build(BuildContext context) {
-    return CustomScrollView(
-      slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 30),
-          sliver: SliverList(
-            delegate: SliverChildListDelegate([
-              const _PageHeader(
-                eyebrow: 'YOUR ACTIVITY',
-                title: 'Scan history',
-                subtitle: 'Review your previous pest analysis sessions.',
-              ),
-              const SizedBox(height: 22),
-              if (records.isEmpty)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 42,
-                  ),
-                  decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(22),
-                    border: Border.all(color: AppColors.line),
-                  ),
-                  child: const Column(
-                    children: [
-                      Icon(
-                        Icons.history_rounded,
-                        size: 48,
-                        color: AppColors.green,
-                      ),
-                      SizedBox(height: 13),
-                      Text(
-                        'No scans yet',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w800,
-                          color: AppColors.ink,
-                        ),
-                      ),
-                      SizedBox(height: 6),
-                      Text(
-                        'Your completed AI analyses will appear here after the model is connected.',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: AppColors.muted,
-                          fontSize: 12,
-                          height: 1.5,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              else
-                ...records.map((record) => _HistoryTile(record: record)),
-            ]),
-          ),
+  void paint(Canvas canvas, Size size) {
+    if (values.isEmpty) return;
+
+    const left = 35.0;
+    const right = 10.0;
+    const top = 20.0;
+    const bottom = 30.0;
+
+    final chartWidth = size.width - left - right;
+    final chartHeight = size.height - top - bottom;
+
+    final gridPaint = Paint()
+      ..color = Colors.grey.shade300
+      ..strokeWidth = 1;
+
+    final linePaint = Paint()
+      ..color = green
+      ..strokeWidth = 3
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round;
+
+    final dotPaint = Paint()
+      ..color = forest
+      ..style = PaintingStyle.fill;
+
+    const textStyle = TextStyle(
+      color: muted,
+      fontSize: 10,
+    );
+
+    for (int i = 0; i <= 4; i++) {
+      final y = top + chartHeight * i / 4;
+
+      canvas.drawLine(
+        Offset(left, y),
+        Offset(size.width - right, y),
+        gridPaint,
+      );
+
+      final label = TextPainter(
+        text: TextSpan(
+          text: '${100 - i * 25}%',
+          style: textStyle,
         ),
-      ],
-    );
-  }
-}
+        textDirection: ui.TextDirection.ltr,
+      )..layout();
 
-class ScanRecord {
-  const ScanRecord({
-    required this.title,
-    required this.date,
-    required this.status,
-  });
+      label.paint(canvas, Offset(0, y - 6));
+    }
 
-  final String title;
-  final DateTime date;
-  final String status;
-}
+    final points = <Offset>[];
 
-class _HistoryTile extends StatelessWidget {
-  const _HistoryTile({required this.record});
+    for (int i = 0; i < values.length; i++) {
+      final x = values.length == 1
+          ? left + chartWidth / 2
+          : left + chartWidth * i / (values.length - 1);
 
-  final ScanRecord record;
+      final y = top + chartHeight * (1 - values[i] / 100);
 
-  @override
-  Widget build(BuildContext context) {
-    return ListTile(
-      tileColor: Colors.white,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(15),
-        side: const BorderSide(color: AppColors.line),
-      ),
-      leading: const CircleAvatar(
-        backgroundColor: AppColors.mint,
-        child: Icon(Icons.image_search, color: AppColors.forest),
-      ),
-      title: Text(
-        record.title,
-        style: const TextStyle(fontWeight: FontWeight.w700),
-      ),
-      subtitle: Text(record.status),
-      trailing: Text(
-        MaterialLocalizations.of(context).formatMediumDate(record.date),
-        style: const TextStyle(color: AppColors.muted, fontSize: 11),
-      ),
-    );
-  }
-}
+      points.add(Offset(x, y));
+    }
 
-class SettingsPage extends StatelessWidget {
-  const SettingsPage({super.key});
+    final path = Path();
 
-  @override
-  Widget build(BuildContext context) {
-    return CustomScrollView(
-      slivers: [
-        SliverPadding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 30),
-          sliver: SliverList(
-            delegate: SliverChildListDelegate([
-              const _PageHeader(
-                eyebrow: 'PREFERENCES',
-                title: 'Settings',
-                subtitle: 'Application information and project status.',
-              ),
-              const SizedBox(height: 22),
-              Container(
-                padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  color: AppColors.forest,
-                  borderRadius: BorderRadius.circular(22),
-                ),
-                child: const Row(
-                  children: [
-                    CircleAvatar(
-                      radius: 26,
-                      backgroundColor: Colors.white,
-                      child: Icon(Icons.eco, color: AppColors.forest, size: 28),
-                    ),
-                    SizedBox(width: 13),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'PestGuard',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                          SizedBox(height: 3),
-                          Text(
-                            'AI Pest Detection System',
-                            style: TextStyle(
-                              color: Colors.white70,
-                              fontSize: 12,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Text('v1.0', style: TextStyle(color: Colors.white70)),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 16),
-              const _SettingsTile(
-                icon: Icons.memory_outlined,
-                title: 'Hardware integration',
-                subtitle: 'NodeMCU connection planned',
-                trailingText: 'Pending',
-              ),
-              const _SettingsTile(
-                icon: Icons.cloud_outlined,
-                title: 'AI model connection',
-                subtitle: 'Roboflow backend integration',
-                trailingText: 'Pending',
-              ),
-              const _SettingsTile(
-                icon: Icons.photo_library_outlined,
-                title: 'Image access',
-                subtitle: 'Gallery and camera selection',
-                trailingText: 'Available',
-              ),
-              const SizedBox(height: 18),
-              const _InfoBanner(),
-              const SizedBox(height: 22),
-              const Center(
-                child: Text(
-                  'Designed to support smarter crop monitoring.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: AppColors.muted, fontSize: 11),
-                ),
-              ),
-            ]),
-          ),
-        ),
-      ],
-    );
-  }
-}
+    if (points.isNotEmpty) {
+      path.moveTo(points.first.dx, points.first.dy);
 
-class _SettingsTile extends StatelessWidget {
-  const _SettingsTile({
-    required this.icon,
-    required this.title,
-    required this.subtitle,
-    required this.trailingText,
-  });
+      for (int i = 1; i < points.length; i++) {
+        path.lineTo(points[i].dx, points[i].dy);
+      }
 
-  final IconData icon;
-  final String title;
-  final String subtitle;
-  final String trailingText;
+      canvas.drawPath(path, linePaint);
+    }
 
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(17),
-        border: Border.all(color: AppColors.line),
-      ),
-      child: Row(
-        children: [
-          Container(
-            height: 40,
-            width: 40,
-            decoration: BoxDecoration(
-              color: AppColors.mint,
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(icon, color: AppColors.forest, size: 20),
-          ),
-          const SizedBox(width: 11),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.ink,
-                    fontSize: 13,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  subtitle,
-                  style: const TextStyle(color: AppColors.muted, fontSize: 10),
-                ),
-              ],
-            ),
-          ),
-          Text(
-            trailingText,
-            style: const TextStyle(
-              color: AppColors.green,
-              fontSize: 10,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
+    for (int i = 0; i < points.length; i++) {
+      canvas.drawCircle(points[i], 5, dotPaint);
 
-class _PageHeader extends StatelessWidget {
-  const _PageHeader({
-    required this.eyebrow,
-    required this.title,
-    required this.subtitle,
-  });
-
-  final String eyebrow;
-  final String title;
-  final String subtitle;
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          eyebrow,
+      final label = TextPainter(
+        text: TextSpan(
+          text: '${values[i].toStringAsFixed(1)}%',
           style: const TextStyle(
-            color: AppColors.green,
+            color: forest,
             fontSize: 10,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.4,
+            fontWeight: FontWeight.bold,
           ),
         ),
-        const SizedBox(height: 7),
-        Text(
-          title,
-          style: const TextStyle(
-            color: AppColors.ink,
-            fontSize: 28,
-            fontWeight: FontWeight.w800,
-            letterSpacing: -0.7,
-          ),
+        textDirection: ui.TextDirection.ltr,
+      )..layout();
+
+      label.paint(
+        canvas,
+        Offset(
+          (points[i].dx - label.width / 2)
+              .clamp(left, size.width - right - label.width),
+          (points[i].dy - 19)
+              .clamp(0, size.height - label.height),
         ),
-        const SizedBox(height: 5),
-        Text(
-          subtitle,
-          style: const TextStyle(color: AppColors.muted, fontSize: 13),
-        ),
-      ],
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(
+    covariant ConfidenceGraphPainter oldDelegate,
+  ) {
+    return oldDelegate.values != values;
+  }
+}
+
+class SectionTitle extends StatelessWidget {
+  final String title;
+
+  const SectionTitle(this.title, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Text(
+      title,
+      style: const TextStyle(
+        fontSize: 18,
+        fontWeight: FontWeight.bold,
+        color: forest,
+      ),
     );
   }
 }
